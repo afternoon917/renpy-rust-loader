@@ -396,7 +396,7 @@ def build_rust_staticlib() -> tuple[dict[str, Any], list[str]]:
         "library_dirs": [str(lib_dir.resolve())],
         "libraries": ["renpy_rust"],
         "linux_libraries": ["dl", "pthread", "m"],
-        "windows_libraries": ["ws2_32", "userenv", "ntdll", "bcrypt", "advapi32"],
+        "windows_libraries": ["ws2_32", "userenv", "ntdll", "bcrypt", "advapi32", "synchronization"],
     }
     depends = [str(staticlib), "src/renpy_rust.h"]
     return kwargs, depends
