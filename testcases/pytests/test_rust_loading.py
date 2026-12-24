@@ -101,8 +101,10 @@ def test_gltexture_from_surface_cpu_premultiply_and_no_mutation():
 def test_core_pixel_kernels_match_disabled_baseline_subprocess():
     """Verify _renpy Rust SIMD kernels match the original C fallback bit-for-bit."""
     worker = r"""
-import json, _renpy
+import json
+import renpy
 from renpy import pygame
+import _renpy
 
 w, h = 29, 9
 a = pygame.Surface((w, h), pygame.SRCALPHA, 32)
@@ -138,8 +140,10 @@ print(json.dumps(out))
     env_off = os.environ.copy()
     env_off["RENPY_RUST_DISABLE"] = "1"
 
-    p_on = subprocess.run([sys.executable, "-c", worker], cwd=root, env=env_on, capture_output=True, text=True, check=True)
-    p_off = subprocess.run([sys.executable, "-c", worker], cwd=root, env=env_off, capture_output=True, text=True, check=True)
+    p_on = subprocess.run([sys.executable, "-c", worker], cwd=root, env=env_on, capture_output=True, text=True)
+    assert p_on.returncode == 0, f"rust=on failed:\n{p_on.stderr}"
+    p_off = subprocess.run([sys.executable, "-c", worker], cwd=root, env=env_off, capture_output=True, text=True)
+    assert p_off.returncode == 0, f"rust=off failed:\n{p_off.stderr}"
     assert p_on.stdout.strip() == p_off.stdout.strip()
 
 
