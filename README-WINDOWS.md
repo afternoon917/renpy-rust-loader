@@ -38,7 +38,7 @@ All optimizations are enabled by default and fall back cleanly to the original C
    uv sync
    ```
 2. Download `renpy-8.6.2-rust-loader-win64` from the latest passing **Windows Rust Build & Benchmark** GitHub Actions run.
-3. Extract `renpy-8.6.2-rust-loader-win64.zip` into the repository root (overwriting the matching `.py` files and placing the complete consistent `.pyd` set in place).
+3. Extract `renpy-8.6.2-rust-loader-win64.zip` into the repository root (it contains the complete consistent `.pyd` set, updated `.py` files, and `lib\py3-windows-x86_64\dev\*.dll` including `librenpyall.dll` and `libwinpthread-1.dll`, so only Python 3.12 via `uv sync` is required).
 4. Launch a game:
    ```powershell
    uv run python -X utf8 renpy.py C:\path\to\your\game
@@ -50,11 +50,12 @@ All optimizations are enabled by default and fall back cleanly to the original C
 
 1. Install **llvm-mingw** (`llvm-mingw-*-ucrt-x86_64.zip`) from [mstorsjo/llvm-mingw releases](https://github.com/mstorsjo/llvm-mingw/releases) and add its `bin` folder to `PATH`.
 2. Download `renpy-8.6.2-windev.zip` from the [Ren'Py `8.6.2.26112614` release](https://github.com/renpy/renpy/releases/tag/8.6.2.26112614) and extract it into the repository root so `lib\py3-windows-x86_64\dev` exists.
-3. Install Rust (`rustup`) and add the matching ABI target:
+3. Because `renpy/__init__.py` restricts DLL lookup with `SetDefaultDllDirectories(0x1000)`, copy `libwinpthread-1.dll` (and `libc++.dll`, `libunwind.dll` if present) from `<llvm-mingw>\x86_64-w64-mingw32\bin` (or `<llvm-mingw>\bin`) into `lib\py3-windows-x86_64\dev\`.
+4. Install Rust (`rustup`) and add the matching ABI target:
    ```powershell
    rustup target add x86_64-pc-windows-gnullvm
    ```
-4. Sync Python dependencies and build:
+5. Sync Python dependencies and build:
    ```powershell
    uv sync
    .\run.ps1 --build

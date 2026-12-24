@@ -38,8 +38,10 @@ jobs:
           $dest = "$env:RUNNER_TEMP\llvm-mingw"
           Invoke-WebRequest -Uri $url -OutFile $zip
           Expand-Archive -Path $zip -DestinationPath $dest -Force
-          $bin = (Get-ChildItem -Path $dest -Directory | Select-Object -First 1).FullName + "\bin"
+          $llvmRoot = (Get-ChildItem -Path $dest -Directory | Select-Object -First 1).FullName
+          $bin = "$llvmRoot\bin"
           Write-Host "Adding $bin to PATH"
+          "LLVM_MINGW_ROOT=$llvmRoot" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
           "$bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
           & "$bin\clang.exe" --version
 
@@ -50,10 +52,21 @@ jobs:
           $zip = "$env:RUNNER_TEMP\renpy-windev.zip"
           Invoke-WebRequest -Uri $url -OutFile $zip
           Expand-Archive -Path $zip -DestinationPath . -Force
-          if (-not (Test-Path "lib\py3-windows-x86_64\dev")) {
-              throw "lib\py3-windows-x86_64\dev not found after extracting windev archive"
+          $devDir = "lib\py3-windows-x86_64\dev"
+          if (-not (Test-Path $devDir)) {
+              throw "$devDir not found after extracting windev archive"
           }
-          Get-ChildItem "lib\py3-windows-x86_64\dev" | Select-Object Name
+          foreach ($dll in @("libwinpthread-1.dll", "libc++.dll", "libunwind.dll")) {
+              $src = "$env:LLVM_MINGW_ROOT\x86_64-w64-mingw32\bin\$dll"
+              if (-not (Test-Path $src)) {
+                  $src = "$env:LLVM_MINGW_ROOT\bin\$dll"
+              }
+              if (Test-Path $src) {
+                  Copy-Item $src "$devDir\$dll" -Force
+                  Write-Host "Staged $dll from $src"
+              }
+          }
+          Get-ChildItem $devDir -Filter "*.dll" | Select-Object Name
 
       - name: Set up Rust toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -71,6 +84,12 @@ jobs:
         run: |
           $env:RENPY_SKIP_CARGO = "1"
           pwsh -File run.ps1 --build
+          foreach ($pat in @("_renpy*.pyd", "renpy\_rust_loader*.pyd", "renpy\pygame\error*.pyd", "renpy\gl2\gl2texture*.pyd")) {
+              Get-Item $pat | ForEach-Object {
+                  Write-Host "=== DLL imports: $($_.FullName) ==="
+                  llvm-objdump -p $_.FullName | Select-String "DLL Name:"
+              }
+          }
 
       - name: Run pytest suite
         shell: pwsh
@@ -95,7 +114,7 @@ jobs:
         run: |
           $stage = "dist\pkg"
           $repoRoot = (Get-Location).Path
-          New-Item -ItemType Directory -Force -Path "$stage\renpy" | Out-Null
+          New-Item -ItemType Directory -Force -Path "$stage\renpy", "$stage\lib\py3-windows-x86_64\dev" | Out-Null
           Get-ChildItem -Path $repoRoot -Filter "_renpy*.pyd" -File | ForEach-Object {
               Copy-Item $_.FullName "$stage\"
           }
@@ -105,6 +124,7 @@ jobs:
               New-Item -ItemType Directory -Force -Path (Split-Path -Parent $dest) | Out-Null
               Copy-Item $_.FullName $dest
           }
+          Copy-Item "lib\py3-windows-x86_64\dev\*.dll" "$stage\lib\py3-windows-x86_64\dev\"
           Copy-Item "renpy\__init__.py" "$stage\renpy\"
           Copy-Item "renpy\loader.py" "$stage\renpy\"
           Copy-Item "renpy\script.py" "$stage\renpy\"
