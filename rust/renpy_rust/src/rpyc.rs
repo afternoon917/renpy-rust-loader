@@ -20,6 +20,7 @@
 // WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 
 use std::fs::{self, File};
+use std::io::ErrorKind;
 use std::path::PathBuf;
 use std::slice;
 use std::str;
@@ -31,6 +32,8 @@ use crate::loader::zlib_decompress_slice;
 use crate::{RenpyRustBytes, RenpyRustRpycItem};
 
 const RPYC2_HEADER: &[u8] = b"RENPY RPC2";
+const MAX_COALESCE_GAP: u64 = 64 * 1024;
+const MAX_SPAN_BYTES: u64 = 16 * 1024 * 1024;
 
 fn read_exact_at_pos(file: &File, offset: u64, buf: &mut [u8]) -> Result<(), ()> {
     #[cfg(unix)]
@@ -92,6 +95,14 @@ fn parse_and_decompress_rpyc(raw: &[u8]) -> Result<(i32, [u8; 16], Vec<u8>), ()>
     }
 }
 
+fn verify_source_md5(src_bytes: &[u8], magic: &[u8], rpyc_digest: &[u8]) -> bool {
+    let mut hasher = Md5::new();
+    hasher.update(src_bytes);
+    hasher.update(magic);
+    let rpy_digest: [u8; 16] = hasher.finalize().into();
+    rpy_digest == rpyc_digest
+}
+
 fn prefetch_one_disk(
     dir: &str,
     fn_stem: &str,
@@ -108,34 +119,32 @@ fn prefetch_one_disk(
     let rpy_path = PathBuf::from(format!("{}.rpy", base_prefix));
     let rpyc_path = PathBuf::from(format!("{}{}", base_prefix, compiled_ext));
 
-    let has_ren = ren_py_path.exists();
-    let has_rpy = rpy_path.exists();
-
-    // Let Python raise the conflict error if both exist.
-    if has_ren && has_rpy {
-        return None;
-    }
-
-    if !rpyc_path.exists() {
-        return None;
-    }
-
     let rpyc_bytes = fs::read(&rpyc_path).ok()?;
     if rpyc_bytes.len() < 16 {
         return None;
     }
+    let rpyc_digest = &rpyc_bytes[rpyc_bytes.len() - 16..];
 
-    if has_ren || has_rpy {
-        let src_path = if has_ren { &ren_py_path } else { &rpy_path };
-        let src_bytes = fs::read(src_path).ok()?;
-        let mut hasher = Md5::new();
-        hasher.update(&src_bytes);
-        hasher.update(magic);
-        let rpy_digest: [u8; 16] = hasher.finalize().into();
-        let rpyc_digest = &rpyc_bytes[rpyc_bytes.len() - 16..];
-        if rpy_digest != rpyc_digest {
-            return None;
+    match fs::read(&rpy_path) {
+        Ok(src_bytes) => {
+            // Let Python raise the conflict error if both .rpy and _ren.py exist.
+            if ren_py_path.exists() {
+                return None;
+            }
+            if !verify_source_md5(&src_bytes, magic, rpyc_digest) {
+                return None;
+            }
         }
+        Err(e) if e.kind() == ErrorKind::NotFound => match fs::read(&ren_py_path) {
+            Ok(src_bytes) => {
+                if !verify_source_md5(&src_bytes, magic, rpyc_digest) {
+                    return None;
+                }
+            }
+            Err(e2) if e2.kind() == ErrorKind::NotFound => {}
+            Err(_) => return None,
+        },
+        Err(_) => return None,
     }
 
     parse_and_decompress_rpyc(&rpyc_bytes).ok()
@@ -256,31 +265,77 @@ pub extern "C" fn renpy_rust_prefetch_archive_rpyc_batch(
         return;
     };
 
+    for i in 0..count {
+        unsafe { *out_items.add(i) = RenpyRustRpycItem::default() };
+    }
+
     let Ok(file) = File::open(path_str) else {
-        for i in 0..count {
-            unsafe { *out_items.add(i) = RenpyRustRpycItem::default() };
-        }
         return;
     };
 
-    let ranges: Vec<(u64, u64)> = (0..count)
-        .map(|i| unsafe { (*offsets.add(i), *lengths.add(i)) })
-        .collect();
+    let mut valid: Vec<(usize, u64, u64)> = Vec::with_capacity(count);
+    for i in 0..count {
+        let (offset, length) = unsafe { (*offsets.add(i), *lengths.add(i)) };
+        if (16..=(256 * 1024 * 1024)).contains(&length) && offset.checked_add(length).is_some() {
+            valid.push((i, offset, length));
+        }
+    }
+    if valid.is_empty() {
+        return;
+    }
 
-    let results: Vec<Option<(i32, [u8; 16], Vec<u8>)>> = ranges
-        .par_iter()
-        .map(|&(offset, length)| {
-            if length < 16 || length > (256 * 1024 * 1024) {
-                return None;
+    valid.sort_unstable_by_key(|&(_, off, len)| (off, len));
+
+    // Coalesce contiguous or nearby entries (gap <= 64 KiB, span <= 16 MiB)
+    // to eliminate concurrent Windows FILE_OBJECT lock contention and redundant syscalls.
+    let mut spans: Vec<(u64, u64)> = Vec::new();
+    let mut entries: Vec<(usize, usize, u64, u64)> = Vec::with_capacity(valid.len());
+    for (orig_idx, offset, length) in valid {
+        let entry_end = offset + length;
+        let attach_existing = match spans.last() {
+            Some(&(span_start, span_end)) => {
+                offset <= span_end.saturating_add(MAX_COALESCE_GAP)
+                    && entry_end.max(span_end).saturating_sub(span_start) <= MAX_SPAN_BYTES
             }
-            let mut raw = vec![0u8; length as usize];
-            read_exact_at_pos(&file, offset, &mut raw).ok()?;
-            parse_and_decompress_rpyc(&raw).ok()
+            None => false,
+        };
+        if attach_existing {
+            let last = spans.last_mut().unwrap();
+            last.1 = last.1.max(entry_end);
+            entries.push((orig_idx, spans.len() - 1, offset, length));
+        } else {
+            spans.push((offset, entry_end));
+            entries.push((orig_idx, spans.len() - 1, offset, length));
+        }
+    }
+
+    let span_bufs: Vec<Option<(u64, Vec<u8>)>> = spans
+        .iter()
+        .map(|&(span_start, span_end)| {
+            let span_len = (span_end - span_start) as usize;
+            let mut buf = vec![0u8; span_len];
+            if read_exact_at_pos(&file, span_start, &mut buf).is_ok() {
+                Some((span_start, buf))
+            } else {
+                None
+            }
         })
         .collect();
 
-    for (i, item) in results.into_iter().enumerate() {
-        write_rpyc_result(unsafe { out_items.add(i) }, item);
+    let results: Vec<(usize, Option<(i32, [u8; 16], Vec<u8>)>)> = entries
+        .par_iter()
+        .map(|&(orig_idx, span_idx, offset, length)| {
+            let res = span_bufs[span_idx].as_ref().and_then(|(span_start, buf)| {
+                let rel_start = (offset - *span_start) as usize;
+                let rel_end = rel_start + length as usize;
+                parse_and_decompress_rpyc(&buf[rel_start..rel_end]).ok()
+            });
+            (orig_idx, res)
+        })
+        .collect();
+
+    for (orig_idx, item) in results {
+        write_rpyc_result(unsafe { out_items.add(orig_idx) }, item);
     }
 }
 
@@ -419,6 +474,56 @@ mod tests {
         assert_eq!(unsafe { slice::from_raw_parts(aout[1].data.ptr, aout[1].data.len) }, b"legacy-slot1");
         renpy_rust_free_rpyc_items(aout.as_mut_ptr(), aout.len());
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_prefetch_archive_coalescing_and_gaps() {
+        let nanos = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+        let dir = std::env::temp_dir().join(format!("renpy_rust_rpyc_coal_{nanos}"));
+        fs::create_dir_all(&dir).unwrap();
+
+        let e0 = make_rpyc2(b"s1-a", b"entry-zero", [1u8; 16]);
+        let e1 = make_rpyc2(b"s1-b", b"entry-one", [2u8; 16]);
+        let e2 = make_rpyc2(b"s1-c", b"entry-two-after-gap", [3u8; 16]);
+
+        let mut arc = Vec::new();
+        arc.extend_from_slice(b"RPA!");
+        let off0 = arc.len() as u64;
+        arc.extend_from_slice(&e0);
+        // Contiguous entry (coalesced into span 0)
+        let off1 = arc.len() as u64;
+        arc.extend_from_slice(&e1);
+        // Gap > MAX_COALESCE_GAP (splits into span 1)
+        arc.resize(arc.len() + (MAX_COALESCE_GAP as usize) + 1024, 0u8);
+        let off2 = arc.len() as u64;
+        arc.extend_from_slice(&e2);
+
+        let arc_path = dir.join("coalesce.rpa");
+        fs::write(&arc_path, &arc).unwrap();
+        let ap = arc_path.to_str().unwrap();
+
+        // Pass out-of-order offsets plus one invalid (too-short) entry to verify orig_idx mapping.
+        let offs = [off2, off0, 0u64, off1];
+        let lens = [e2.len() as u64, e0.len() as u64, 4u64, e1.len() as u64];
+        let mut out = vec![RenpyRustRpycItem::default(); 4];
+        renpy_rust_prefetch_archive_rpyc_batch(ap.as_ptr(), ap.len(), offs.as_ptr(), lens.as_ptr(), 4, out.as_mut_ptr());
+
+        assert_eq!(out[0].status, 0);
+        assert_eq!(unsafe { slice::from_raw_parts(out[0].data.ptr, out[0].data.len) }, b"entry-two-after-gap");
+        assert_eq!(out[0].digest, [3u8; 16]);
+
+        assert_eq!(out[1].status, 0);
+        assert_eq!(unsafe { slice::from_raw_parts(out[1].data.ptr, out[1].data.len) }, b"entry-zero");
+        assert_eq!(out[1].digest, [1u8; 16]);
+
+        assert_eq!(out[2].status, 1);
+
+        assert_eq!(out[3].status, 0);
+        assert_eq!(unsafe { slice::from_raw_parts(out[3].data.ptr, out[3].data.len) }, b"entry-one");
+        assert_eq!(out[3].digest, [2u8; 16]);
+
+        renpy_rust_free_rpyc_items(out.as_mut_ptr(), out.len());
         let _ = fs::remove_dir_all(&dir);
     }
 }

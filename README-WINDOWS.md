@@ -74,17 +74,17 @@ uv run python scripts/bench_loading.py
 
 | Benchmark | Baseline (C/Python) | Rust Enabled | Speedup |
 | :--- | ---: | ---: | ---: |
-| `bbox_4k_sprite_ms` | 8.85 ms | 2.67 ms | **3.32x** |
-| `bbox_4k_empty_ms` | 7.35 ms | 2.22 ms | **3.31x** |
-| `bbox_4k_opaque_ms` | 0.00 ms | 0.00 ms | **0.97x** |
-| `bbox_1080p_sprite_ms` | 2.24 ms | 0.30 ms | **7.45x** |
-| `premul_4k_core_ms` | 28.58 ms | 6.12 ms | **4.67x** |
-| `premul_1080p_core_ms` | 7.16 ms | 1.03 ms | **6.97x** |
-| `blend_1080p_ms` | 2.74 ms | 1.58 ms | **1.73x** |
-| `colormatrix_1080p_ms` | 10.34 ms | 3.16 ms | **3.27x** |
-| `walkdir_5000_files_nfc_ms` | 8.55 ms | 3.97 ms | **2.15x** |
-| `rpyc_disk_200_full_ms` | 48.19 ms | 13.77 ms | **3.50x** |
-| `rpyc_archive_200_full_ms` | 17.86 ms | 12.40 ms | **1.44x** |
-| `gltex_from_surface_4k_premul_ms` | N/A (GPU path) | 6.63 ms | skips GPU FBO pass |
+| `bbox_4k_sprite_ms` | 9.08 ms | 2.06 ms | **4.42x** |
+| `bbox_4k_empty_ms` | 7.67 ms | 2.50 ms | **3.07x** |
+| `bbox_4k_opaque_ms` | 0.00 ms | 0.00 ms | **1.01x** |
+| `bbox_1080p_sprite_ms` | 2.23 ms | 0.33 ms | **6.68x** |
+| `premul_4k_core_ms` | 28.57 ms | 6.36 ms | **4.49x** |
+| `premul_1080p_core_ms` | 7.06 ms | 0.99 ms | **7.17x** |
+| `blend_1080p_ms` | 2.86 ms | 1.47 ms | **1.95x** |
+| `colormatrix_1080p_ms` | 10.39 ms | 3.27 ms | **3.18x** |
+| `walkdir_5000_files_nfc_ms` | 8.22 ms | 4.13 ms | **1.99x** |
+| `rpyc_disk_200_full_ms` | 39.10 ms | 12.80 ms | **3.05x** |
+| `rpyc_archive_200_full_ms` | 14.69 ms | 10.98 ms | **1.34x** |
+| `gltex_from_surface_4k_premul_ms` | N/A (GPU path) | 6.26 ms | skips GPU FBO pass |
 
 *(See the GitHub Actions **Windows Rust Build & Benchmark** job summary for live Windows numbers on `windows-latest`.)*
