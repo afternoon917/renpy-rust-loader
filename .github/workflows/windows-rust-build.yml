@@ -1,0 +1,120 @@
+name: Windows Rust Build & Benchmark
+
+on:
+  push:
+    branches:
+      - "work/**"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  windows-build:
+    runs-on: windows-latest
+    env:
+      SDL_VIDEODRIVER: dummy
+      SDL_AUDIODRIVER: dummy
+      RENPY_RUST_TARGET: x86_64-pc-windows-gnullvm
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up uv and Python 3.12
+        uses: astral-sh/setup-uv@v5
+        with:
+          python-version: "3.12"
+          enable-cache: true
+
+      - name: Install Python dependencies
+        run: uv sync
+
+      - name: Install llvm-mingw (UCRT x86_64)
+        shell: pwsh
+        run: |
+          $url = "https://github.com/mstorsjo/llvm-mingw/releases/download/20261215/llvm-mingw-20261215-ucrt-x86_64.zip"
+          $zip = "$env:RUNNER_TEMP\llvm-mingw.zip"
+          $dest = "$env:RUNNER_TEMP\llvm-mingw"
+          Invoke-WebRequest -Uri $url -OutFile $zip
+          Expand-Archive -Path $zip -DestinationPath $dest -Force
+          $bin = (Get-ChildItem -Path $dest -Directory | Select-Object -First 1).FullName + "\bin"
+          Write-Host "Adding $bin to PATH"
+          "$bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          & "$bin\clang.exe" --version
+
+      - name: Download Ren'Py 8.6.2 windev package
+        shell: pwsh
+        run: |
+          $url = "https://github.com/renpy/renpy/releases/download/8.6.2.26112614/renpy-8.6.2-windev.zip"
+          $zip = "$env:RUNNER_TEMP\renpy-windev.zip"
+          Invoke-WebRequest -Uri $url -OutFile $zip
+          Expand-Archive -Path $zip -DestinationPath . -Force
+          if (-not (Test-Path "lib\py3-windows-x86_64\dev")) {
+              throw "lib\py3-windows-x86_64\dev not found after extracting windev archive"
+          }
+          Get-ChildItem "lib\py3-windows-x86_64\dev" | Select-Object Name
+
+      - name: Set up Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-gnullvm
+
+      - name: Run Rust unit tests (x86_64-pc-windows-gnullvm)
+        run: cargo test --manifest-path rust/renpy_rust/Cargo.toml --release --target x86_64-pc-windows-gnullvm
+
+      - name: Build Rust staticlib for x86_64-pc-windows-gnullvm
+        run: cargo build --release --target x86_64-pc-windows-gnullvm --manifest-path rust/renpy_rust/Cargo.toml
+
+      - name: Build Ren'Py 8.6.2 Windows extensions
+        shell: pwsh
+        run: |
+          $env:RENPY_SKIP_CARGO = "1"
+          pwsh -File run.ps1 --build
+
+      - name: Run pytest suite
+        shell: pwsh
+        run: |
+          uv run pytest `
+            testcases/pytests/test_rust_loading.py `
+            testcases/pytests/test_display_im.py `
+            testcases/pytests/test_gl2_gl2texture.py `
+            testcases/pytests/test_loader.py `
+            testcases/pytests/test_script.py `
+            testcases/pytests/test_pygame_surface.py
+
+      - name: Run A/B loading benchmarks
+        shell: pwsh
+        run: |
+          $out = uv run python scripts/bench_loading.py
+          $out | Write-Host
+          $out | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Encoding utf8 -Append
+
+      - name: Package Windows artifacts
+        shell: pwsh
+        run: |
+          $stage = "dist\pkg"
+          $repoRoot = (Get-Location).Path
+          New-Item -ItemType Directory -Force -Path "$stage\renpy" | Out-Null
+          Get-ChildItem -Path $repoRoot -Filter "_renpy*.pyd" -File | ForEach-Object {
+              Copy-Item $_.FullName "$stage\"
+          }
+          Get-ChildItem -Path "$repoRoot\renpy" -Filter "*.pyd" -File -Recurse | ForEach-Object {
+              $rel = [System.IO.Path]::GetRelativePath($repoRoot, $_.FullName)
+              $dest = Join-Path $stage $rel
+              New-Item -ItemType Directory -Force -Path (Split-Path -Parent $dest) | Out-Null
+              Copy-Item $_.FullName $dest
+          }
+          Copy-Item "renpy\__init__.py" "$stage\renpy\"
+          Copy-Item "renpy\loader.py" "$stage\renpy\"
+          Copy-Item "renpy\script.py" "$stage\renpy\"
+          if (Test-Path "README-WINDOWS.md") {
+              Copy-Item "README-WINDOWS.md" "$stage\"
+          }
+          Compress-Archive -Path "$stage\*" -DestinationPath "dist\renpy-8.6.2-rust-loader-win64.zip" -Force
+
+      - name: Upload Windows build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: renpy-8.6.2-rust-loader-win64
+          path: dist/renpy-8.6.2-rust-loader-win64.zip

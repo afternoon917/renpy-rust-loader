@@ -49,8 +49,14 @@ def _build():
     setuplib.extra_compile_args = ["-Wno-unused-function"]
     setuplib.extra_link_args = []
 
+    rust_kwargs, rust_depends = setuplib.build_rust_staticlib()
+
+    def attach_rust(ext_name):
+        setuplib.extensions[ext_name]["depends"].extend(rust_depends)
+
     # src/ directory.
-    cython("_renpy", ["src/core.c"], packages="sdl3 libpng")
+    cython("_renpy", ["src/core.c"], packages="sdl3 libpng", **rust_kwargs)
+    attach_rust("_renpy")
 
     # renpy.pygame
     cython("renpy.pygame.iostream", packages="sdl3")
@@ -73,7 +79,8 @@ def _build():
     cython("renpy.pygame.color", packages="sdl3")
     cython("renpy.pygame.rect", packages="sdl3")
     cython("renpy.pygame.error", packages="sdl3")
-    cython("renpy.pygame.surface", ["src/pygame/surface_deallocation.c"], packages="sdl3")
+    cython("renpy.pygame.surface", ["src/pygame/surface_deallocation.c"], packages="sdl3", **rust_kwargs)
+    attach_rust("renpy.pygame.surface")
     cython("renpy.pygame.draw", packages="sdl3")
     cython(
         "renpy.pygame.gfxdraw",
@@ -88,6 +95,8 @@ def _build():
     cython("renpy.pydict")
     cython("renpy.style")
     cython("renpy.encryption")
+    cython("renpy._rust_loader", **rust_kwargs)
+    attach_rust("renpy._rust_loader")
     cython(
         "renpy.tfd",
         ["src/tinyfiledialogs/tinyfiledialogs.c"],
@@ -128,7 +137,8 @@ def _build():
     cython("renpy.gl2.gl2polygon", packages="sdl3")
     cython("renpy.gl2.gl2model", packages="sdl3")
     cython("renpy.gl2.gl2draw", packages="sdl3")
-    cython("renpy.gl2.gl2texture", packages="sdl3")
+    cython("renpy.gl2.gl2texture", packages="sdl3", **rust_kwargs)
+    attach_rust("renpy.gl2.gl2texture")
     cython("renpy.gl2.gl2uniform", packages="sdl3")
     cython("renpy.gl2.gl2physics", packages="sdl3")
     cython("renpy.gl2.gl2shader", packages="sdl3")

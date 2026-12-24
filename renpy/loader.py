@@ -37,6 +37,48 @@ from renpy.pygame.iostream import IOPath, IOBuffer, IOSubFile
 from renpy.compat.pickle import loads
 from renpy.webloader import DownloadNeeded
 
+try:
+    from renpy import _rust_loader as _rust_loader
+except ImportError:
+    _rust_loader = None
+
+
+def _use_rust_loader() -> bool:
+    return _rust_loader is not None and _rust_loader.is_enabled("loader")
+
+
+def _nfc_lower(s: str) -> str:
+    if s.isascii():
+        return s.lower()
+    return unicodedata.normalize("NFC", s.lower())
+
+
+def _zlib_decompress(data: bytes) -> bytes:
+    if _use_rust_loader():
+        return _rust_loader.decompress_zlib(data)
+    return zlib.decompress(data)
+
+
+def _deobfuscate_rpav3_index(index: dict, key: int) -> dict:
+    for k in index.keys():
+        if len(index[k][0]) == 2:
+            index[k] = [(offset ^ key, dlen ^ key) for offset, dlen in index[k]]
+        else:
+            index_list = []
+
+            for offset, dlen, start in index[k]:
+                if start:
+                    if not isinstance(start, bytes):
+                        start = start.encode("latin-1")
+
+                    index_list.append((start,))
+
+                index_list.append((offset ^ key, dlen ^ key))
+
+            index[k] = index_list
+
+    return index
+
 
 # Physical Paths
 def get_path(fn):
@@ -155,27 +197,10 @@ class RPAv3ArchiveHandler(object):
         offset = int(l[8:24], 16)
         key = int(l[25:33], 16)
         infile.seek(offset)
-        index = loads(zlib.decompress(infile.read()))
+        index = loads(_zlib_decompress(infile.read()))
 
         # Deobfuscate the index.
-        for k in index.keys():
-            if len(index[k][0]) == 2:
-                index[k] = [(offset ^ key, dlen ^ key) for offset, dlen in index[k]]
-            else:
-                index_list = []
-
-                for offset, dlen, start in index[k]:
-                    if start:
-                        if not isinstance(start, bytes):
-                            start = start.encode("latin-1")
-
-                        index_list.append((start,))
-
-                    index_list.append((offset ^ key, dlen ^ key))
-
-                index[k] = index_list
-
-        return index
+        return _deobfuscate_rpav3_index(index, key)
 
 
 archive_handlers.append(RPAv3ArchiveHandler)
@@ -201,7 +226,7 @@ class RPAv2ArchiveHandler(object):
         l = infile.read(24)
         offset = int(l[8:], 16)
         infile.seek(offset)
-        index = loads(zlib.decompress(infile.read()))
+        index = loads(_zlib_decompress(infile.read()))
 
         return index
 
@@ -226,7 +251,7 @@ class RPAv1ArchiveHandler(object):
 
     @staticmethod
     def read_index(infile):
-        return loads(zlib.decompress(infile.read()))
+        return loads(_zlib_decompress(infile.read()))
 
 
 archive_handlers.append(RPAv1ArchiveHandler)
@@ -246,10 +271,10 @@ def index_files():
         find_apks()
 
     for _dir, fn in listdirfiles():
-        lower_map[unicodedata.normalize("NFC", fn.lower())] = fn
+        lower_map[_nfc_lower(fn)] = fn
 
     for fn in remote_files:
-        lower_map[unicodedata.normalize("NFC", fn.lower())] = fn
+        lower_map[_nfc_lower(fn)] = fn
 
 
 def index_archives():
@@ -261,6 +286,66 @@ def index_archives():
 
     archives.clear()
     renpy.config.archives.clear()
+
+    if _use_rust_loader() and len(arc_files) >= 2:
+        specs = []
+        rust_jobs = []
+        rust_job_indices = []
+
+        for stem, ext, fn in arc_files:
+            chosen = None
+            with open(fn, "rb") as f:
+                peek, handlers = archive_handlers.spec(ext)
+                file_header = f.read(peek)
+
+                for header, handler in handlers:
+                    if not file_header.startswith(header):
+                        continue
+
+                    f.seek(0, 0)
+                    if handler is RPAv3ArchiveHandler:
+                        line = f.read(40)
+                        offset = int(line[8:24], 16)
+                        key = int(line[25:33], 16)
+                        chosen = ("v3", fn, handler, key)
+                        rust_job_indices.append(len(specs))
+                        rust_jobs.append((fn, offset))
+                    elif handler is RPAv2ArchiveHandler:
+                        line = f.read(24)
+                        offset = int(line[8:], 16)
+                        chosen = ("v2", fn, handler, None)
+                        rust_job_indices.append(len(specs))
+                        rust_jobs.append((fn, offset))
+                    elif handler is RPAv1ArchiveHandler:
+                        chosen = ("v1", fn, handler, None)
+                        rust_job_indices.append(len(specs))
+                        rust_jobs.append((fn, 0))
+                    else:
+                        chosen = ("custom", fn, handler, None)
+                    break
+
+            specs.append((stem, fn, chosen))
+
+        rust_results = _rust_loader.decompress_rpa_indices(rust_jobs) if rust_jobs else []
+        rust_map = {idx: data for idx, data in zip(rust_job_indices, rust_results)}
+
+        for i, (stem, fn, chosen) in enumerate(specs):
+            if chosen is not None:
+                kind, _afn, handler, key = chosen
+                raw = rust_map.get(i)
+                if kind in ("v3", "v2", "v1") and raw is not None:
+                    index = loads(raw)
+                    if kind == "v3":
+                        index = _deobfuscate_rpav3_index(index, key)
+                    archives.append((fn, index))
+                else:
+                    with open(fn, "rb") as f:
+                        index = handler.read_index(f)
+                        archives.append((fn, index))
+
+            renpy.config.archives.append(stem)
+
+        return
 
     for stem, ext, fn in arc_files:
         with open(fn, "rb") as f:
@@ -286,6 +371,12 @@ def walkdir(path, elide=None):
             return
 
         path = os.path.normpath(path)
+        if _use_rust_loader():
+            rels = _rust_loader.walkdir(path)
+            if rels is not None:
+                yield from rels
+                return
+
         elide = len(path) + 1
 
     for de in os.scandir(path):
@@ -332,7 +423,7 @@ def scandirfiles():
 
     seen = set()
 
-    def add(dn, fn, files, seen):
+    def add(dn, fn, files, seen, nfc_lower=None):
         fn = str(fn)
 
         if fn in seen:
@@ -346,7 +437,7 @@ def scandirfiles():
 
         files.append((dn, fn))
         seen.add(fn)
-        loadable_cache[unicodedata.normalize("NFC", fn.lower())] = True
+        loadable_cache[nfc_lower if nfc_lower is not None else _nfc_lower(fn)] = True
 
         # Build the tree used to traverse files.
 
@@ -430,6 +521,7 @@ def scandirfiles_from_filesystem(add, seen):
     """
 
     exts = archive_handlers.exts
+    use_rust = _use_rust_loader()
 
     for i in renpy.config.searchpath:
         if i == renpy.config.commondir:
@@ -438,6 +530,22 @@ def scandirfiles_from_filesystem(add, seen):
             files = game_files
 
         i = os.path.join(renpy.config.basedir, i)
+
+        if use_rust:
+            if not os.path.exists(i) and not renpy.config.developer:
+                continue
+
+            pairs = _rust_loader.walkdir_with_nfc(os.path.normpath(i))
+            if pairs is not None:
+                for j, nfc in pairs:
+                    stem, _, ext = j.rpartition(".")
+                    ext = "." + ext
+
+                    if ext in exts:
+                        arc_files.append((stem, ext, f"{i}/{j}"))
+                    else:
+                        add(i, j, files, seen, nfc)
+                continue
 
         for j in walkdir(i):
             # Use rpartition as much faster than pathlib and splitext.
@@ -502,7 +610,7 @@ def load_core(name):
     Returns an open python file object of the given type.
     """
 
-    name = lower_map.get(unicodedata.normalize("NFC", name.lower()), name)
+    name = lower_map.get(_nfc_lower(name), name)
 
     if renamed := renpy.config.renamed_files.get(name.lower()):
         return load_core(renamed)
@@ -764,7 +872,7 @@ def loadable_core(name):
     Returns True if the name is loadable with load, False if it is not.
     """
 
-    name = lower_map.get(unicodedata.normalize("NFC", name.lower()), name)
+    name = lower_map.get(_nfc_lower(name), name)
 
     if name in loadable_cache:
         return loadable_cache[name]
@@ -828,7 +936,7 @@ def transpath(path: str) -> str | None:
     """
 
     path = path.lstrip("/")
-    path = lower_map.get(unicodedata.normalize("NFC", path.lower()), path)
+    path = lower_map.get(_nfc_lower(path), path)
 
     for d in renpy.config.searchpath:
         fn = os.path.join(renpy.config.basedir, d, path)

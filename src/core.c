@@ -1,17 +1,31 @@
 #include "renpy.h"
+#include "renpy_rust.h"
 #include <SDL3/SDL.h>
 #include <renpy/pygame/surface_api.h>
 #include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
 #include <math.h>
 
 // Shows how to do this.
 #if SDL_BYTEORDER == SDL_BIG_ENDIAN
 #endif
 
+static int use_rust_core = 1;
+
 /* Initializes the stuff found in this file.
  */
 void core_init() {
     import_renpy__pygame__surface();
+    const char *dis = getenv("RENPY_RUST_DISABLE");
+    const char *core_flag = getenv("RENPY_RUST_CORE");
+    if (dis && strcmp(dis, "1") == 0) {
+        use_rust_core = 0;
+    } else if (core_flag && strcmp(core_flag, "0") == 0) {
+        use_rust_core = 0;
+    } else {
+        use_rust_core = 1;
+    }
 }
 
 /* This pixellates a 32-bit RGBA pygame surface to a destination
@@ -338,20 +352,28 @@ void map32_core(PyObject *pysrc,
     srcrow = srcpixels;
     dstrow = dstpixels;
 
-    for (y = 0; y < srch; y++) {
-        srcp = srcrow;
-        dstp = dstrow;
+    if (use_rust_core) {
+        renpy_rust_map32(
+            (const uint8_t *) srcpixels, srcpitch,
+            (uint8_t *) dstpixels, dstpitch,
+            srcw, srch,
+            rmap, gmap, bmap, amap);
+    } else {
+        for (y = 0; y < srch; y++) {
+            srcp = srcrow;
+            dstp = dstrow;
 
 
-        for (x = 0; x < srcw; x++) {
-            *dstp++ = rmap[(unsigned char) *srcp++];
-            *dstp++ = gmap[(unsigned char) *srcp++];
-            *dstp++ = bmap[(unsigned char) *srcp++];
-            *dstp++ = amap[(unsigned char) *srcp++];
+            for (x = 0; x < srcw; x++) {
+                *dstp++ = rmap[(unsigned char) *srcp++];
+                *dstp++ = gmap[(unsigned char) *srcp++];
+                *dstp++ = bmap[(unsigned char) *srcp++];
+                *dstp++ = amap[(unsigned char) *srcp++];
+            }
+
+            srcrow += srcpitch;
+            dstrow += dstpitch;
         }
-
-        srcrow += srcpitch;
-        dstrow += dstpitch;
     }
 
     Py_END_ALLOW_THREADS
@@ -456,20 +478,28 @@ void linmap32_core(PyObject *pysrc,
     srcrow = srcpixels;
     dstrow = dstpixels;
 
-    for (y = 0; y < srch; y++) {
-        srcp = srcrow;
-        dstp = dstrow;
+    if (use_rust_core) {
+        renpy_rust_linmap32(
+            (const uint8_t *) srcpixels, srcpitch,
+            (uint8_t *) dstpixels, dstpitch,
+            srcw, srch,
+            rmul, gmul, bmul, amul);
+    } else {
+        for (y = 0; y < srch; y++) {
+            srcp = srcrow;
+            dstp = dstrow;
 
 
-        for (x = 0; x < srcw; x++) {
-            *dstp++ = ((unsigned char) *srcp++) * rmul >> 8;
-            *dstp++ = ((unsigned char) *srcp++) * gmul >> 8;
-            *dstp++ = ((unsigned char) *srcp++) * bmul >> 8;
-            *dstp++ = ((unsigned char) *srcp++) * amul >> 8;
+            for (x = 0; x < srcw; x++) {
+                *dstp++ = ((unsigned char) *srcp++) * rmul >> 8;
+                *dstp++ = ((unsigned char) *srcp++) * gmul >> 8;
+                *dstp++ = ((unsigned char) *srcp++) * bmul >> 8;
+                *dstp++ = ((unsigned char) *srcp++) * amul >> 8;
+            }
+
+            srcrow += srcpitch;
+            dstrow += dstpitch;
         }
-
-        srcrow += srcpitch;
-        dstrow += dstpitch;
     }
 
     Py_END_ALLOW_THREADS
@@ -938,21 +968,29 @@ void alphamunge_core(PyObject *pysrc,
     srcline = srcpixels;
     dstline = dstpixels;
 
-    for (y = 0; y < dsth; y++) {
+    if (use_rust_core) {
+        renpy_rust_alphamunge(
+            (const uint8_t *) srcpixels, srcpitch,
+            (uint8_t *) dstpixels, dstpitch,
+            dstw, dsth,
+            src_bypp, src_aoff, dst_aoff, amap);
+    } else {
+        for (y = 0; y < dsth; y++) {
 
-        srcp = srcline + src_aoff;
-        dstp = dstline + dst_aoff;
+            srcp = srcline + src_aoff;
+            dstp = dstline + dst_aoff;
 
-        for (x = 0; x < dstw; x++) {
+            for (x = 0; x < dstw; x++) {
 
-            *dstp = amap[*srcp];
-            srcp += src_bypp;
-            dstp += 4; // Need an alpha channel.
+                *dstp = amap[*srcp];
+                srcp += src_bypp;
+                dstp += 4; // Need an alpha channel.
+            }
+
+            srcline += srcpitch;
+            dstline += dstpitch;
+
         }
-
-        srcline += srcpitch;
-        dstline += dstpitch;
-
     }
 
     Py_END_ALLOW_THREADS
@@ -1407,25 +1445,33 @@ void blend32_core_std(PyObject *pysrca, PyObject *pysrcb, PyObject *pydst,
     dstw = dst->w;
     dsth = dst->h;
 
-    for (y = 0; y < dsth; y++) {
+    if (use_rust_core) {
+        renpy_rust_blend32(
+            (const uint8_t *) srcapixels, srcapitch,
+            (const uint8_t *) srcbpixels, srcbpitch,
+            (uint8_t *) dstpixels, dstpitch,
+            dstw, dsth, alpha);
+    } else {
+        for (y = 0; y < dsth; y++) {
 
-        unsigned int *dp = (unsigned int *)(dstpixels + dstpitch * y);
-        unsigned int *dpe = dp + dstw;
+            unsigned int *dp = (unsigned int *)(dstpixels + dstpitch * y);
+            unsigned int *dpe = dp + dstw;
 
-        unsigned int *sap = (unsigned int *)(srcapixels + srcapitch * y);
-        unsigned int *sbp = (unsigned int *)(srcbpixels + srcbpitch * y);
+            unsigned int *sap = (unsigned int *)(srcapixels + srcapitch * y);
+            unsigned int *sbp = (unsigned int *)(srcbpixels + srcbpitch * y);
 
-        while (dp < dpe) {
-            unsigned int sal = *sap++;
-            unsigned int sbl = *sbp++;
+            while (dp < dpe) {
+                unsigned int sal = *sap++;
+                unsigned int sbl = *sbp++;
 
-            unsigned int sah = (sal >> 8) & 0xff00ff;
-            unsigned int sbh = (sbl >> 8) & 0xff00ff;
+                unsigned int sah = (sal >> 8) & 0xff00ff;
+                unsigned int sbh = (sbl >> 8) & 0xff00ff;
 
-            sal &= 0xff00ff;
-            sbl &= 0xff00ff;
+                sal &= 0xff00ff;
+                sbl &= 0xff00ff;
 
-            *dp++ = I(sal, sbl, alpha) | (I(sah, sbh, alpha) << 8);
+                *dp++ = I(sal, sbl, alpha) | (I(sah, sbh, alpha) << 8);
+            }
         }
     }
 
@@ -1477,31 +1523,40 @@ void imageblend32_core_std(PyObject *pysrca, PyObject *pysrcb,
     dstw = dst->w;
     dsth = dst->h;
 
-    for (y = 0; y < dsth; y++) {
+    if (use_rust_core) {
+        renpy_rust_imageblend32(
+            (const uint8_t *) srcapixels, srcapitch,
+            (const uint8_t *) srcbpixels, srcbpitch,
+            (uint8_t *) dstpixels, dstpitch,
+            (const uint8_t *) imgpixels, imgpitch,
+            dstw, dsth, alpha_off, amap);
+    } else {
+        for (y = 0; y < dsth; y++) {
 
-        unsigned int *dp = (unsigned int *)(dstpixels + dstpitch * y);
-        unsigned int *dpe = dp + dstw;
+            unsigned int *dp = (unsigned int *)(dstpixels + dstpitch * y);
+            unsigned int *dpe = dp + dstw;
 
-        unsigned int *sap = (unsigned int *)(srcapixels + srcapitch * y);
-        unsigned int *sbp = (unsigned int *)(srcbpixels + srcbpitch * y);
+            unsigned int *sap = (unsigned int *)(srcapixels + srcapitch * y);
+            unsigned int *sbp = (unsigned int *)(srcbpixels + srcbpitch * y);
 
-        unsigned char *ip = (unsigned char *)(imgpixels + imgpitch * y);
-        ip += alpha_off;
+            unsigned char *ip = (unsigned char *)(imgpixels + imgpitch * y);
+            ip += alpha_off;
 
-        while (dp < dpe) {
-            unsigned char alpha = (unsigned char) amap[*ip];
-            ip += 4;
+            while (dp < dpe) {
+                unsigned char alpha = (unsigned char) amap[*ip];
+                ip += 4;
 
-            unsigned int sal = *sap++;
-            unsigned int sbl = *sbp++;
+                unsigned int sal = *sap++;
+                unsigned int sbl = *sbp++;
 
-            unsigned int sah = (sal >> 8) & 0xff00ff;
-            unsigned int sbh = (sbl >> 8) & 0xff00ff;
+                unsigned int sah = (sal >> 8) & 0xff00ff;
+                unsigned int sbh = (sbl >> 8) & 0xff00ff;
 
-            sal &= 0xff00ff;
-            sbl &= 0xff00ff;
+                sal &= 0xff00ff;
+                sbl &= 0xff00ff;
 
-            *dp++ = I(sal, sbl, alpha) | (I(sah, sbh, alpha) << 8);
+                *dp++ = I(sal, sbl, alpha) | (I(sah, sbh, alpha) << 8);
+            }
         }
     }
 
@@ -1546,53 +1601,57 @@ void colormatrix32_core(PyObject *pysrc, PyObject *pydst,
     dstw = dst->w;
     dsth = dst->h;
 
-    int o0 = c04 * 255;
-    int o1 = c14 * 255;
-    int o2 = c24 * 255;
-    int o3 = c34 * 255;
+    if (use_rust_core) {
+        const float c20_arr[20] = {
+            c00, c01, c02, c03, c04,
+            c10, c11, c12, c13, c14,
+            c20, c21, c22, c23, c24,
+            c30, c31, c32, c33, c34,
+        };
+        renpy_rust_colormatrix32(
+            (const uint8_t *) srcpixels, srcpitch,
+            (uint8_t *) dstpixels, dstpitch,
+            dstw, dsth, c20_arr);
+    } else {
+        int o0 = c04 * 255;
+        int o1 = c14 * 255;
+        int o2 = c24 * 255;
+        int o3 = c34 * 255;
 
-    for (y = 0; y < dsth; y++) {
+        for (y = 0; y < dsth; y++) {
 
-        int r;
+            int r;
 
-        unsigned char *dp =  dstpixels + dstpitch * y;
-        unsigned char *dpe = dp + dstw * 4;
-        unsigned char *sp = srcpixels + srcpitch * y;
+            unsigned char *dp =  dstpixels + dstpitch * y;
+            unsigned char *dpe = dp + dstw * 4;
+            unsigned char *sp = srcpixels + srcpitch * y;
 
-        while (dp < dpe) {
-            unsigned char s0 = *sp++;
-            unsigned char s1 = *sp++;
-            unsigned char s2 = *sp++;
-            unsigned char s3 = *sp++;
+            while (dp < dpe) {
+                unsigned char s0 = *sp++;
+                unsigned char s1 = *sp++;
+                unsigned char s2 = *sp++;
+                unsigned char s3 = *sp++;
 
-/*             *dp++ = (unsigned char) */
-/*                 fminf(255, fmaxf(0, fmaf(s0, c00, fmaf(s1, c01, fmaf(s2, c02, fmaf(s3, c03, o0)))))); */
-/*             *dp++ = (unsigned char) */
-/*                 fminf(255, fmaxf(0, fmaf(s0, c10, fmaf(s1, c11, fmaf(s2, c12, fmaf(s3, c13, o1)))))); */
-/*             *dp++ = (unsigned char) */
-/*                 fminf(255, fmaxf(0, fmaf(s0, c20, fmaf(s1, c21, fmaf(s2, c22, fmaf(s3, c23, o2)))))); */
-/*             *dp++ = (unsigned char) */
-/*                 fminf(255, fmaxf(0, fmaf(s0, c30, fmaf(s1, c31, fmaf(s2, c32, fmaf(s3, c33, o3)))))); */
+                r = o0 + (int) (c00 * s0 + c01 * s1 + c02 * s2 + c03 * s3);
+                if (r < 0) r = 0;
+                if (r > 255) r = 255;
+                *dp++ = r;
 
-            r = o0 + (int) (c00 * s0 + c01 * s1 + c02 * s2 + c03 * s3);
-            if (r < 0) r = 0;
-            if (r > 255) r = 255;
-            *dp++ = r;
+                r = o1 + (int) (c10 * s0 + c11 * s1 + c12 * s2 + c13 * s3);
+                if (r < 0) r = 0;
+                if (r > 255) r = 255;
+                *dp++ = r;
 
-            r = o1 + (int) (c10 * s0 + c11 * s1 + c12 * s2 + c13 * s3);
-            if (r < 0) r = 0;
-            if (r > 255) r = 255;
-            *dp++ = r;
+                r = o2 + (int) (c20 * s0 + c21 * s1 + c22 * s2 + c23 * s3);
+                if (r < 0) r = 0;
+                if (r > 255) r = 255;
+                *dp++ = r;
 
-            r = o2 + (int) (c20 * s0 + c21 * s1 + c22 * s2 + c23 * s3);
-            if (r < 0) r = 0;
-            if (r > 255) r = 255;
-            *dp++ = r;
-
-            r = o3 + (int) (c30 * s0 + c31 * s1 + c32 * s2 + c33 * s3);
-            if (r < 0) r = 0;
-            if (r > 255) r = 255;
-            *dp++ = r;
+                r = o3 + (int) (c30 * s0 + c31 * s1 + c32 * s2 + c33 * s3);
+                if (r < 0) r = 0;
+                if (r > 255) r = 255;
+                *dp++ = r;
+            }
         }
     }
 
@@ -1625,18 +1684,25 @@ void staticgray_core(PyObject *pysrc, PyObject *pydst,
     dstw = dst->w;
     dsth = dst->h;
 
-    for (y = 0; y < dsth; y++) {
-        unsigned char *s = &srcpixels[y * srcpitch];
-        unsigned char *d = &dstpixels[y * dstpitch];
+    if (use_rust_core) {
+        renpy_rust_staticgray(
+            (const uint8_t *) srcpixels, srcpitch,
+            (uint8_t *) dstpixels, dstpitch,
+            dstw, dsth, rmul, gmul, bmul, amul, shift, vmap);
+    } else {
+        for (y = 0; y < dsth; y++) {
+            unsigned char *s = &srcpixels[y * srcpitch];
+            unsigned char *d = &dstpixels[y * dstpitch];
 
-        for (x = 0; x < dstw; x++) {
-            int sum = 0;
+            for (x = 0; x < dstw; x++) {
+                int sum = 0;
 
-            sum += *s++ * rmul;
-            sum += *s++ * gmul;
-            sum += *s++ * bmul;
-            sum += *s++ * amul;
-            *d++ = (unsigned char) vmap[sum >> shift];
+                sum += *s++ * rmul;
+                sum += *s++ * gmul;
+                sum += *s++ * bmul;
+                sum += *s++ * amul;
+                *d++ = (unsigned char) vmap[sum >> shift];
+            }
         }
     }
 
@@ -1668,23 +1734,30 @@ void premultiply_alpha_core(PyObject *pysrc, PyObject *pydst) {
     dstw = dst->w;
     dsth = dst->h;
 
-    for (y = 0; y < dsth; y++) {
-        unsigned char *s = &srcpixels[y * srcpitch];
-        unsigned char *d = &dstpixels[y * dstpitch];
+    if (use_rust_core) {
+        renpy_rust_premultiply_alpha_u32(
+            (const uint8_t *) srcpixels, srcpitch,
+            (uint8_t *) dstpixels, dstpitch,
+            dstw, dsth, 0);
+    } else {
+        for (y = 0; y < dsth; y++) {
+            unsigned char *s = &srcpixels[y * srcpitch];
+            unsigned char *d = &dstpixels[y * dstpitch];
 
-        for (x = 0; x < dstw; x++) {
+            for (x = 0; x < dstw; x++) {
 
-            unsigned short a, b, g, r;
+                unsigned short a, b, g, r;
 
-            r = *s++;
-            g = *s++;
-            b = *s++;
-            a = *s++;
+                r = *s++;
+                g = *s++;
+                b = *s++;
+                a = *s++;
 
-            *d++ = (unsigned char) ((r * a) / 255);
-            *d++ = (unsigned char) ((g * a) / 255);
-            *d++ = (unsigned char) ((b * a) / 255);
-            *d++ = (unsigned char) a;
+                *d++ = (unsigned char) ((r * a) / 255);
+                *d++ = (unsigned char) ((g * a) / 255);
+                *d++ = (unsigned char) ((b * a) / 255);
+                *d++ = (unsigned char) a;
+            }
         }
     }
 

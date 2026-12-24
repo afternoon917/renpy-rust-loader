@@ -29,6 +29,26 @@ from .error import error
 # from pygame.locals import SRCALPHA
 
 import atexit
+import os
+
+cdef extern from "renpy_rust.h":
+    int renpy_rust_bounding_rect_u32(
+        const Uint8 *pixels,
+        int pitch,
+        int width,
+        int height,
+        Uint32 amask,
+        Uint32 amin,
+        int *out_x,
+        int *out_y,
+        int *out_w,
+        int *out_h
+    ) nogil
+
+cdef bint _use_rust_bounding_rect = (
+    os.environ.get("RENPY_RUST_DISABLE") != "1"
+    and os.environ.get("RENPY_RUST_BOUNDING_RECT", "1") != "0"
+)
 
 cdef extern from "pygame/surface_deallocation.h":
     enum:
@@ -924,6 +944,28 @@ cdef class Surface:
 
 
         cdef Uint8 *pixels = <Uint8 *> self.sdl_surface.pixels
+        cdef int bx = 0
+        cdef int by = 0
+        cdef int bw = 0
+        cdef int bh = 0
+        cdef int rust_rc = -1
+
+        if _use_rust_bounding_rect and format.bytes_per_pixel == 4 and self.sdl_surface.pitch > 0:
+            with nogil:
+                rust_rc = renpy_rust_bounding_rect_u32(
+                    pixels,
+                    self.sdl_surface.pitch,
+                    self.sdl_surface.w,
+                    self.sdl_surface.h,
+                    amask,
+                    amin,
+                    &bx,
+                    &by,
+                    &bw,
+                    &bh,
+                )
+            if rust_rc == 0:
+                return Rect((bx, by, bw, bh))
 
         with nogil:
 

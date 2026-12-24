@@ -73,6 +73,10 @@ cdef class GLTexture(GL2Model):
     # that.
     cdef Surface surface
 
+    # Optional CPU-premultiplied RGBA pixel buffer prepared in from_surface().
+    cdef unsigned char *premul_pixels
+    cdef Py_ssize_t premul_size
+
     # The texture loader associated with this texture.
     cdef TextureLoader loader
 

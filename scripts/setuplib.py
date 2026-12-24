@@ -24,6 +24,7 @@
 
 import errno
 import os
+import subprocess
 import sys
 import time
 from collections import defaultdict
@@ -365,6 +366,40 @@ def package_flags(*packages: str) -> PackageFlags:
                     rv[k].append(i)
 
     return rv
+
+
+def build_rust_staticlib() -> tuple[dict[str, Any], list[str]]:
+    """
+    Builds the pure-Rust static library crate (rust/renpy_rust) and returns
+    (cython_kwargs, depends_list) for attaching to extensions that call into it.
+    """
+
+    manifest = Path("rust/renpy_rust/Cargo.toml")
+    skip_cargo = os.environ.get("RENPY_SKIP_CARGO") == "1"
+
+    cmd = ["cargo", "build", "--release", "--manifest-path", str(manifest)]
+    if os.name == "nt":
+        target = os.environ.get("RENPY_RUST_TARGET", "x86_64-pc-windows-gnullvm")
+        cmd.extend(["--target", target])
+        lib_dir = Path("rust/renpy_rust/target") / target / "release"
+    else:
+        lib_dir = Path("rust/renpy_rust/target/release")
+
+    staticlib = lib_dir / "librenpy_rust.a"
+    if not skip_cargo or not staticlib.exists():
+        subprocess.run(cmd, check=True)
+
+    if not staticlib.exists():
+        raise RuntimeError(f"Expected Rust static library at {staticlib}, but it was not found.")
+
+    kwargs: dict[str, Any] = {
+        "library_dirs": [str(lib_dir.resolve())],
+        "libraries": ["renpy_rust"],
+        "linux_libraries": ["dl", "pthread", "m"],
+        "windows_libraries": ["ws2_32", "userenv", "ntdll", "bcrypt", "advapi32"],
+    }
+    depends = [str(staticlib), "src/renpy_rust.h"]
+    return kwargs, depends
 
 
 def setup(name, version):

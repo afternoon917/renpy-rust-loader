@@ -237,6 +237,7 @@ backup_blacklist = {
     "renpy.test.testsettings",
     "renpy.tfd",
     "renpy.gl2",
+    "renpy._rust_loader",
     "renpycoverage",
 }
 

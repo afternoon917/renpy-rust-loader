@@ -38,6 +38,7 @@ import time
 import collections
 import weakref
 import math
+import os
 
 import renpy
 from renpy.uguu.gl cimport *
@@ -49,6 +50,22 @@ from renpy.gl2.gl2model cimport GL2Model
 
 from renpy.display.matrix cimport Matrix
 from renpy.gl2.gl2statecache cimport GLStateCache
+
+cdef extern from "renpy_rust.h":
+    void renpy_rust_premultiply_alpha_u32(
+        const unsigned char *src,
+        int src_pitch,
+        unsigned char *dst,
+        int dst_pitch,
+        int width,
+        int height,
+        int round_mode
+    ) nogil
+
+cdef bint _use_rust_cpu_premultiply = (
+    os.environ.get("RENPY_RUST_DISABLE") != "1"
+    and os.environ.get("RENPY_RUST_CPU_PREMULTIPLY", "1") != "0"
+)
 
 cdef extern from "ffmedia.h":
     ctypedef struct MediaVideoYUV:
@@ -308,6 +325,16 @@ cdef class GLTexture(GL2Model):
     are no longer required.
     """
 
+    def __cinit__(GLTexture self):
+        self.premul_pixels = NULL
+        self.premul_size = 0
+
+    def __dealloc__(GLTexture self):
+        if self.premul_pixels != NULL:
+            free(self.premul_pixels)
+            self.premul_pixels = NULL
+            self.premul_size = 0
+
     def __init__(GLTexture self, size, TextureLoader loader, generate=False):
 
         cdef unsigned char *pixels
@@ -391,9 +418,55 @@ cdef class GLTexture(GL2Model):
         Called to indicate this texture should be loaded from a surface.
         """
 
+        cdef Surface surf
+        cdef SDL_Surface *s
+        cdef const SDL_PixelFormatDetails *fmt
+        cdef unsigned char *buf
+        cdef Py_ssize_t byte_len
+        cdef int w
+        cdef int h
+        cdef int src_pitch
+        cdef int dst_pitch
+
+        if self.premul_pixels != NULL:
+            free(self.premul_pixels)
+            self.premul_pixels = NULL
+            self.premul_size = 0
+
         self.surface = surface
         self.properties = dict(properties)
         self.properties["mipmap"] = self.should_have_mipmaps(properties)
+
+        if (
+            _use_rust_cpu_premultiply
+            and not self.properties.get("premultiplied", False)
+            and isinstance(surface, Surface)
+        ):
+            surf = <Surface> surface
+            s = surf.sdl_surface
+            if s != NULL and s.pixels != NULL and self.width > 0 and self.height > 0 and s.w >= self.width and s.h >= self.height:
+                fmt = SDL_GetPixelFormatDetails(s.format)
+                if fmt != NULL and fmt.bytes_per_pixel == 4 and fmt.Amask == 0xFF000000 and fmt.Ashift == 24 and s.pitch >= self.width * 4:
+                    w = self.width
+                    h = self.height
+                    src_pitch = s.pitch
+                    dst_pitch = w * 4
+                    byte_len = (<Py_ssize_t> dst_pitch) * (<Py_ssize_t> h)
+                    buf = <unsigned char *> malloc(byte_len)
+                    if buf != NULL:
+                        with nogil:
+                            renpy_rust_premultiply_alpha_u32(
+                                <const unsigned char *> s.pixels,
+                                src_pitch,
+                                buf,
+                                dst_pitch,
+                                w,
+                                h,
+                                1,
+                            )
+                        self.premul_pixels = buf
+                        self.premul_size = byte_len
+                        self.surface = None
 
         self.mesh = Mesh2.texture_rectangle(
             0.0, 0.0, self.width, self.height,
@@ -555,6 +628,33 @@ cdef class GLTexture(GL2Model):
             return
 
         draw = self.loader.draw
+
+        if self.premul_pixels != NULL:
+            glGenTextures(1, &premultiplied)
+            glActiveTexture(GL_TEXTURE0)
+            self.allocate_texture(premultiplied, self.width, self.height, self.properties)
+            glBindTexture(GL_TEXTURE_2D, premultiplied)
+
+            if not renpy.emscripten and not draw.angle:
+                glGenBuffers(1, &pixel_buffer)
+                glBindBuffer(GL_PIXEL_UNPACK_BUFFER, pixel_buffer)
+                glBufferData(GL_PIXEL_UNPACK_BUFFER, self.premul_size, self.premul_pixels, GL_STREAM_DRAW)
+                glPixelStorei(GL_UNPACK_ROW_LENGTH, 0)
+                glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, self.width, self.height, 0, GL_RGBA, GL_UNSIGNED_BYTE, <void *> 0)
+                glDeleteBuffers(1, &pixel_buffer)
+            else:
+                glPixelStorei(GL_UNPACK_ROW_LENGTH, 0)
+                glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, self.width, self.height, 0, GL_RGBA, GL_UNSIGNED_BYTE, self.premul_pixels)
+
+            self.mipmap_texture(premultiplied, self.width, self.height, self.properties)
+            self.set_number(premultiplied)
+
+            free(self.premul_pixels)
+            self.premul_pixels = NULL
+            self.premul_size = 0
+            self.loaded = True
+            self.surface = None
+            return
 
         s = self.surface.sdl_surface
 

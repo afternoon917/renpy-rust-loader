@@ -417,6 +417,44 @@ class Script:
 
         return rv
 
+    def _can_rust_prefetch(self):
+        rl = getattr(renpy.loader, "_rust_loader", None)
+        if rl is None or not rl.is_enabled("rpyc_prefetch"):
+            return False
+        if renpy.config.file_open_callback is not None:
+            return False
+        if renpy.config.renamed_files:
+            return False
+        return renpy.loader.get_prefixes(tl=False) == [""]
+
+    def _prefetch_rpyc_chunk(self, chunk):
+        rl = renpy.loader._rust_loader
+        force_compile = bool(getattr(getattr(renpy.game, "args", None), "compile", False))
+        disk_items = []
+        archive_groups = {}
+
+        for fn, dir in chunk:
+            if dir is not None:
+                if not force_compile:
+                    disk_items.append((dir, fn, ".rpyc"))
+            else:
+                name = renpy.loader.lower_map.get(renpy.loader._nfc_lower(fn + ".rpyc"), fn + ".rpyc")
+                for afn, index in renpy.loader.archives:
+                    if name in index:
+                        entry = index[name]
+                        if len(entry) == 1 and len(entry[0]) == 2:
+                            offset, dlen = entry[0]
+                            archive_groups.setdefault(afn, []).append((fn, offset, dlen))
+                        break
+
+        cache = {}
+        if disk_items:
+            cache.update(rl.prefetch_disk_rpyc_batch(disk_items, RPYC_MAGIC, force_compile))
+        for afn, items in archive_groups.items():
+            cache.update(rl.prefetch_archive_rpyc_batch(afn, items))
+
+        return cache
+
     def load_script(self):
         script_files = self.sort_script_files()
 
@@ -426,31 +464,59 @@ class Script:
         skipped = 0
 
         last_priority = 0
+        use_prefetch = self._can_rust_prefetch()
+        self._rpyc_prefetch_cache = {}
+        idx = 0
+        total = len(script_files)
 
-        for priority, fn, dir in script_files:
-            if priority != last_priority and renpy.parser.has_parse_errors():
-                skipped += len(script_files) - count
-                break
+        try:
+            while idx < total:
+                priority = script_files[idx][0]
+                if priority != last_priority and renpy.parser.has_parse_errors():
+                    skipped += total - count
+                    break
 
-            last_priority = priority
+                last_priority = priority
 
-            count += 1
-            renpy.display.presplash.progress("Loading script...", count, len(script_files))
+                # Collect up to 64 eligible entries sharing the same priority group
+                # so parse-error stopping boundaries remain exact.
+                group = []
+                prefetch_candidates = []
+                while idx < total and script_files[idx][0] == priority and len(group) < 64:
+                    item = script_files[idx]
+                    idx += 1
+                    group.append(item)
+                    _p, fn, dir = item
+                    if (fn, dir) not in self.loaded_scripts and self.script_filter(fn, dir):
+                        prefetch_candidates.append((fn, dir))
 
-            # Pump the presplash window to prevent marking
-            # our process as unresponsive by OS
-            renpy.display.presplash.pump_window()
+                if use_prefetch and prefetch_candidates:
+                    self._rpyc_prefetch_cache = self._prefetch_rpyc_chunk(prefetch_candidates)
+                else:
+                    self._rpyc_prefetch_cache = {}
 
-            if (fn, dir) in self.loaded_scripts:
-                continue
+                eligible = set(prefetch_candidates)
 
-            if not self.script_filter(fn, dir):
-                skipped += 1
-                continue
+                for _p, fn, dir in group:
+                    count += 1
+                    renpy.display.presplash.progress("Loading script...", count, total)
 
-            self.loaded_scripts.add((fn, dir))
+                    # Pump the presplash window to prevent marking
+                    # our process as unresponsive by OS
+                    renpy.display.presplash.pump_window()
 
-            self.load_appropriate_file(".rpyc", ["_ren.py", ".rpy"], dir, fn, initcode)
+                    if (fn, dir) in self.loaded_scripts:
+                        continue
+
+                    if (fn, dir) not in eligible:
+                        skipped += 1
+                        continue
+
+                    self.loaded_scripts.add((fn, dir))
+
+                    self.load_appropriate_file(".rpyc", ["_ren.py", ".rpy"], dir, fn, initcode)
+        finally:
+            self._rpyc_prefetch_cache = {}
 
         if skipped:
             renpy.display.log.write(f"{skipped} script files skipped.")
@@ -782,7 +848,7 @@ class Script:
             f.seek(0)
             data = f.read()
 
-            return zlib.decompress(data)
+            return renpy.loader._zlib_decompress(data)
 
         # RPYC2 path.
         pos = len(RPYC2_HEADER)
@@ -801,7 +867,7 @@ class Script:
         f.seek(start)
         data = f.read(length)
 
-        return zlib.decompress(data)
+        return renpy.loader._zlib_decompress(data)
 
     def static_transforms(self, stmts):
         """
@@ -961,6 +1027,22 @@ class Script:
             renpy.parser.deferred_parse_errors = old_deferred_parse_errors
             renpy.parser.parsed_expressions = []
 
+    def _decode_prefetched_rpyc(self, slot, bindata):
+        data, stmts = loads(bindata)
+        if not isinstance(data, dict):
+            return None, None
+        if self.key and data.get("key", "unlocked") != self.key:
+            return None, None
+        if data["version"] != script_version:
+            return None, None
+        if slot < 2:
+            self.static_transforms(stmts)
+        deferred = data.get("deferred_parse_errors", None)
+        if deferred:
+            for k, v in deferred.items():
+                renpy.parser.deferred_parse_errors[k].extend(v)
+        return data, stmts
+
     def load_appropriate_file(self, compiled, source_extensions, dir, fn, initcode):
         data = None
         stmts = None
@@ -969,19 +1051,34 @@ class Script:
 
         renpy.game.exception_info = "While loading the script."
 
+        prefetch_cache = getattr(self, "_rpyc_prefetch_cache", None)
+        prefetched = prefetch_cache.pop((fn, dir), None) if prefetch_cache else None
+
         # This can only be a .rpyc file, since we're loading it
         # from an archive.
         if dir is None:
             rpyfn = fn + source
             lastfn = fn + compiled
-            data, stmts = self.load_file(dir, fn + compiled)
+
+            if prefetched is not None:
+                p_slot, p_bindata, p_digest = prefetched
+                try:
+                    data, stmts = self._decode_prefetched_rpyc(p_slot, p_bindata)
+                    if data is not None:
+                        digest = p_digest
+                except Exception:
+                    data = None
+                    stmts = None
 
             if data is None:
-                raise Exception(f"Could not load from archive {lastfn}.")
+                data, stmts = self.load_file(dir, fn + compiled)
 
-            with renpy.loader.load(fn + compiled, tl=False) as f:
-                f.seek(-hashlib.md5().digest_size, 2)
-                digest = f.read(hashlib.md5().digest_size)
+                if data is None:
+                    raise Exception(f"Could not load from archive {lastfn}.")
+
+                with renpy.loader.load(fn + compiled, tl=False) as f:
+                    f.seek(-hashlib.md5().digest_size, 2)
+                    digest = f.read(hashlib.md5().digest_size)
 
         else:
             # Otherwise, we're loading from disk. So we need to decide if
@@ -990,82 +1087,117 @@ class Script:
             rpyfn = None  # prevent the spurious warning.
             rpydigest = None
 
-            rpyfns = []
+            if prefetched is not None and not getattr(renpy.game.args, "compile", False):
+                p_slot, p_bindata, p_digest = prefetched
+                rpyfns = []
+                for source in source_extensions:
+                    cand = dir + "/" + fn + source
+                    renpy.loader.add_auto(cand)
+                    if os.path.exists(cand):
+                        rpyfns.append((source, cand))
 
-            for source in source_extensions:
-                rpyfn = dir + "/" + fn + source
-
-                renpy.loader.add_auto(rpyfn)
-
-                if os.path.exists(rpyfn):
-                    rpyfns.append((source, rpyfn))
-
-            if len(rpyfns) > 1:
-                raise Exception(f"{' and '.join(i[1] for i in rpyfns)} conflict, and can't exist in the same game.")
-            elif rpyfns:
-                source, rpyfn = rpyfns[0]
-
-                with open(rpyfn, "rb") as f:
-                    rpydigest = hashlib.md5(f.read() + RPYC_MAGIC).digest()
-            else:
-                source = source_extensions[-1]
-                rpyfn = dir + "/" + fn + source_extensions[-1]
-
-            try:
-                if os.path.exists(rpycfn):
-                    with open(rpycfn, "rb") as f:
-                        f.seek(-hashlib.md5().digest_size, 2)
-                        rpycdigest = f.read(hashlib.md5().digest_size)
+                if len(rpyfns) == 1:
+                    source, rpyfn = rpyfns[0]
+                    lastfn = rpyfn
+                elif not rpyfns:
+                    source = source_extensions[-1]
+                    rpyfn = dir + "/" + fn + source
+                    lastfn = rpycfn
                 else:
-                    rpycdigest = None
-            except Exception:
-                rpycdigest = None
+                    rpyfns = None
 
-            digest = None
+                if rpyfns is not None:
+                    try:
+                        data, stmts = self._decode_prefetched_rpyc(p_slot, p_bindata)
+                        if data is not None:
+                            digest = p_digest
+                            self.backup_list.append((rpyfn, digest))
+                    except Exception:
+                        renpy.display.log.write(f"While loading {rpycfn!r}")
+                        renpy.display.log.exception()
+                        if "RENPY_RPYC_EXCEPTIONS" in os.environ:
+                            print("While loading", rpycfn)
+                            raise
+                        data = None
+                        stmts = None
 
-            if os.path.exists(rpyfn) and os.path.exists(rpycfn):
-                # Are we forcing a compile?
-                force_compile = renpy.game.args.compile  # type: ignore
+            if data is None:
+                rpyfns = []
 
-                # Use the source file here since it'll be loaded if it exists.
-                lastfn = rpyfn
+                for source in source_extensions:
+                    rpyfn = dir + "/" + fn + source
 
-                data, stmts = None, None
+                    renpy.loader.add_auto(rpyfn)
+
+                    if os.path.exists(rpyfn):
+                        rpyfns.append((source, rpyfn))
+
+                if len(rpyfns) > 1:
+                    raise Exception(f"{' and '.join(i[1] for i in rpyfns)} conflict, and can't exist in the same game.")
+                elif rpyfns:
+                    source, rpyfn = rpyfns[0]
+
+                    with open(rpyfn, "rb") as f:
+                        rpydigest = hashlib.md5(f.read() + RPYC_MAGIC).digest()
+                else:
+                    source = source_extensions[-1]
+                    rpyfn = dir + "/" + fn + source_extensions[-1]
 
                 try:
-                    if rpydigest == rpycdigest and not force_compile:
-                        data, stmts = self.load_file(dir, fn + compiled)
-
-                        if data is None:
-                            print("Could not load " + rpycfn)
-
+                    if os.path.exists(rpycfn):
+                        with open(rpycfn, "rb") as f:
+                            f.seek(-hashlib.md5().digest_size, 2)
+                            rpycdigest = f.read(hashlib.md5().digest_size)
+                    else:
+                        rpycdigest = None
                 except Exception:
-                    renpy.display.log.write(f"While loading {rpycfn!r}")
-                    renpy.display.log.exception()
+                    rpycdigest = None
 
-                    if "RENPY_RPYC_EXCEPTIONS" in os.environ:
-                        print("While loading", rpycfn)
-                        raise
+                digest = None
 
-                if data is None:
+                if os.path.exists(rpyfn) and os.path.exists(rpycfn):
+                    # Are we forcing a compile?
+                    force_compile = renpy.game.args.compile  # type: ignore
+
+                    # Use the source file here since it'll be loaded if it exists.
+                    lastfn = rpyfn
+
+                    data, stmts = None, None
+
+                    try:
+                        if rpydigest == rpycdigest and not force_compile:
+                            data, stmts = self.load_file(dir, fn + compiled)
+
+                            if data is None:
+                                print("Could not load " + rpycfn)
+
+                    except Exception:
+                        renpy.display.log.write(f"While loading {rpycfn!r}")
+                        renpy.display.log.exception()
+
+                        if "RENPY_RPYC_EXCEPTIONS" in os.environ:
+                            print("While loading", rpycfn)
+                            raise
+
+                    if data is None:
+                        data, stmts = self.load_file(dir, fn + source)
+
+                    digest = rpydigest
+
+                elif os.path.exists(rpycfn):
+                    lastfn = rpycfn
+                    data, stmts = self.load_file(dir, fn + compiled)
+
+                    digest = rpycdigest
+
+                elif os.path.exists(rpyfn):
+                    lastfn = rpyfn
                     data, stmts = self.load_file(dir, fn + source)
 
-                digest = rpydigest
+                    digest = rpydigest
 
-            elif os.path.exists(rpycfn):
-                lastfn = rpycfn
-                data, stmts = self.load_file(dir, fn + compiled)
-
-                digest = rpycdigest
-
-            elif os.path.exists(rpyfn):
-                lastfn = rpyfn
-                data, stmts = self.load_file(dir, fn + source)
-
-                digest = rpydigest
-
-            if digest is not None:
-                self.backup_list.append((rpyfn, digest))
+                if digest is not None:
+                    self.backup_list.append((rpyfn, digest))
 
         if data is None or stmts is None:
             raise Exception(f"Could not load file {lastfn}.")  # type: ignore
